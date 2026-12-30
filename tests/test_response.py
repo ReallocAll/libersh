@@ -1,12 +1,13 @@
 import base64
 import hashlib
 import json
+from types import SimpleNamespace
 import pytest
 from libersh.response import (
     MAX_MCP_RESPONSE_BYTES, encode_bytes, fit_page_payload, format_result,
     framed_size, page_payload,
 )
-from libersh.files import decode_payload
+from libersh.files import decode_payload, read_sftp_page
 
 
 def test_binary_and_utf8():
@@ -98,3 +99,41 @@ def test_decode_payload_verifies_chunk_sha256():
         decode_payload(encoded, "base64", expected_sha256="0" * 64)
     with pytest.raises(ValueError, match="64-digit"):
         decode_payload(encoded, "base64", expected_sha256="short")
+
+
+@pytest.mark.asyncio
+async def test_sftp_page_respects_stat_size_and_rejects_unexpected_eof():
+    class GrowingFile:
+        def __init__(self, contents):
+            self.contents = contents
+            self.offset = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def seek(self, offset):
+            self.offset = offset
+
+        async def read(self, size):
+            result = self.contents[self.offset:self.offset + size]
+            self.offset += len(result)
+            return result
+
+    class ChangingSftp:
+        def __init__(self, contents):
+            self.contents = contents
+
+        async def stat(self, path):
+            return SimpleNamespace(size=3)
+
+        def open(self, *_, **__):
+            return GrowingFile(self.contents)
+
+    page = await read_sftp_page(ChangingSftp(b"abcdef"), "/fake", limit=5, encoding="base64")
+    assert page["total_bytes"] == page["next_offset"] == 3
+    assert base64.b64decode(page["data"]) == b"abc"
+    with pytest.raises(ValueError, match="stable source"):
+        await read_sftp_page(ChangingSftp(b"ab"), "/fake", limit=5, encoding="base64")

@@ -21,13 +21,14 @@ async def read_sftp_page(sftp, path: str, *, offset: int = 0, limit: int = DEFAU
     if offset >= size:
         return fit_page_payload(b"", offset, size, limit, {**(metadata or {}), "path": path},
                                 encoding=encoding)
+    requested = min(limit, size - offset)
     data = bytearray()
     async with sftp.open(path, "rb", block_size=65536) as file:
         await file.seek(offset)
-        while len(data) < min(limit, size - offset):
-            chunk = await file.read(min(65536, limit - len(data)))
+        while len(data) < requested:
+            chunk = await file.read(min(65536, requested - len(data)))
             if not chunk:
-                break
+                raise ValueError("Remote file ended before expected size; retry with a stable source")
             data.extend(chunk)
     return fit_page_payload(bytes(data), offset, size, limit,
                             {**(metadata or {}), "path": path}, encoding=encoding)
