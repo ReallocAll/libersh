@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import pytest
 from libersh.response import (
@@ -69,3 +70,31 @@ def test_page_budget_includes_job_metadata():
     assert page["stream"] == "stdout"
     assert page["mcp_response_bytes"] == framed_size(page)
     assert page["mcp_response_bytes"] < MAX_MCP_RESPONSE_BYTES
+
+
+def test_forced_base64_preserves_byte_boundaries():
+    source = "猫猫".encode("utf-8")
+    first = fit_page_payload(source[:2], 0, len(source), 2, encoding="base64")
+    assert first["encoding"] == "base64"
+    assert not first["size_limit_adjusted"]
+    assert first["next_offset"] == 2
+    assert base64.b64decode(first["data"]) == source[:2]
+    tail = fit_page_payload(source[2:], 2, len(source), 4, encoding="base64")
+    assert tail["encoding"] == "base64"
+    assert not tail["has_more"]
+    assert base64.b64decode(tail["data"]) == source[2:]
+    empty = fit_page_payload(b"", len(source), len(source), 2, encoding="base64")
+    assert empty["encoding"] == "base64" and empty["data"] == ""
+    with pytest.raises(ValueError, match="encoding"):
+        fit_page_payload(b"a", 0, 1, 1, encoding="bad")
+
+
+def test_decode_payload_verifies_chunk_sha256():
+    source = b"\x00\xff\x01"
+    encoded = base64.b64encode(source).decode()
+    digest = hashlib.sha256(source).hexdigest()
+    assert decode_payload(encoded, "base64", expected_sha256=digest.upper()) == source
+    with pytest.raises(ValueError, match="mismatch"):
+        decode_payload(encoded, "base64", expected_sha256="0" * 64)
+    with pytest.raises(ValueError, match="64-digit"):
+        decode_payload(encoded, "base64", expected_sha256="short")

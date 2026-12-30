@@ -8,7 +8,11 @@ DEFAULT_PAGE = 64 * 1024
 MAX_MCP_RESPONSE_BYTES = 4 * 1024 * 1024 - 8192
 
 
-def encode_bytes(data: bytes) -> dict:
+def encode_bytes(data: bytes, *, encoding: str = "auto") -> dict:
+    if encoding == "base64":
+        return {"encoding": "base64", "data": base64.b64encode(data).decode("ascii")}
+    if encoding != "auto":
+        raise ValueError("encoding must be auto or base64")
     try:
         content = data.decode("utf-8")
         return {"encoding": "utf-8", "data": content}
@@ -16,8 +20,8 @@ def encode_bytes(data: bytes) -> dict:
         return {"encoding": "base64", "data": base64.b64encode(data).decode("ascii")}
 
 
-def page_payload(data: bytes, offset: int, total: int) -> dict:
-    encoded = encode_bytes(data)
+def page_payload(data: bytes, offset: int, total: int, *, encoding: str = "auto") -> dict:
+    encoded = encode_bytes(data, encoding=encoding)
     return {
         **encoded, "offset": offset, "returned_bytes": len(data),
         "next_offset": offset + len(data), "total_bytes": total,
@@ -36,7 +40,7 @@ def framed_size(payload: dict) -> int:
 
 
 def fit_page_payload(data: bytes, offset: int, total: int, requested_bytes: int,
-                     metadata: dict | None = None) -> dict:
+                     metadata: dict | None = None, *, encoding: str = "auto") -> dict:
     """Fit a file/log page, including its metadata, into the MCP response budget."""
     requested = len(data)
 
@@ -44,13 +48,14 @@ def fit_page_payload(data: bytes, offset: int, total: int, requested_bytes: int,
         chunk = data[:count]
         # Do not split a valid UTF-8 character at the end of the page.
         # Invalid byte sequences elsewhere remain Base64, preserving every byte.
-        try:
-            chunk.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            if exc.reason == "unexpected end of data" and exc.start > 0:
-                chunk = chunk[:exc.start]
+        if encoding == "auto":
+            try:
+                chunk.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if exc.reason == "unexpected end of data" and exc.start > 0:
+                    chunk = chunk[:exc.start]
         payload = {
-            **(metadata or {}), **page_payload(chunk, offset, total),
+            **(metadata or {}), **page_payload(chunk, offset, total, encoding=encoding),
             "requested_bytes": requested_bytes,
             "size_limit_adjusted": len(chunk) < requested,
             "mcp_response_bytes": 0,

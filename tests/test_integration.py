@@ -1,6 +1,7 @@
 """Real SSH protocol + SFTP over loopback, against ephemeral AsyncSSH sshd."""
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -398,3 +399,65 @@ async def test_dynamic_ssh_pkcs8_der_global_key(monkeypatch):
     finally:
         listener.close()
         await listener.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_standard_mcp_binary_transfer_without_file_params(sshd):
+    path = sshd / "portable-file.bin"
+    source = b"prefix" + "猫".encode("utf-8") + bytes(range(256)) * 260
+    chunk_size = 24 * 1024
+    async with Client(mcp) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        for name in ("read_file", "write_file"):
+            definition = tools[name].model_dump(by_alias=True)
+            assert "openai/fileParams" not in (definition.get("_meta") or definition.get("meta") or {})
+        for offset in range(0, len(source), chunk_size):
+            chunk = source[offset:offset + chunk_size]
+            result = await client.call_tool("write_file", {
+                "host": "HOST_LOCAL", "path": str(path), "encoding": "base64",
+                "mode": "offset" if offset else "overwrite", "offset": offset,
+                "data": base64.b64encode(chunk).decode("ascii"),
+                "expected_sha256": hashlib.sha256(chunk).hexdigest(),
+            })
+            assert json.loads(result.content[0].text)["bytes_written"] == len(chunk)
+        # Retry a positional write and ensure it does not append a duplicate.
+        chunk = source[chunk_size:2 * chunk_size]
+        retried = await client.call_tool("write_file", {
+            "host": "HOST_LOCAL", "path": str(path), "encoding": "base64",
+            "mode": "offset", "offset": chunk_size,
+            "data": base64.b64encode(chunk).decode("ascii"),
+            "expected_sha256": hashlib.sha256(chunk).hexdigest(),
+        })
+        assert json.loads(retried.content[0].text)["bytes_written"] == len(chunk)
+        rejected = await client.call_tool("write_file", {
+            "host": "HOST_LOCAL", "path": str(path), "encoding": "base64",
+            "data": "YWJj", "expected_sha256": "0" * 64,
+        })
+        assert "SHA-256 mismatch" in json.loads(rejected.content[0].text)["detail"]
+        # UTF-8-only first page must still be Base64, and no boundary bytes are lost.
+        page_result = await client.call_tool("read_file", {
+            "host": "HOST_LOCAL", "path": str(path),
+            "offset": 0, "limit_bytes": 7, "encoding": "base64",
+        })
+        page = json.loads(page_result.content[0].text)
+        assert base64.b64decode(page["data"]) == source[:7]
+        offset = page["next_offset"]
+        received = bytearray(base64.b64decode(page["data"]))
+        while page["has_more"]:
+            page_result = await client.call_tool("read_file", {
+                "host": "HOST_LOCAL", "path": str(path), "offset": offset,
+                "limit_bytes": chunk_size, "encoding": "base64",
+            })
+            page = json.loads(page_result.content[0].text)
+            assert page["encoding"] == "base64"
+            received.extend(base64.b64decode(page["data"]))
+            offset = page["next_offset"]
+            assert offset == len(received)
+        assert received == source
+        assert path.read_bytes() == source
+        eof_result = await client.call_tool("read_file", {
+            "host": "HOST_LOCAL", "path": str(path),
+            "offset": len(source), "encoding": "base64",
+        })
+        eof = json.loads(eof_result.content[0].text)
+        assert eof["encoding"] == "base64" and eof["data"] == "" and not eof["has_more"]

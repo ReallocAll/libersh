@@ -75,8 +75,8 @@ Dynamic URLs use only `SSH_KEYS`, do not inherit host profiles, and are not list
 | `get_public_keys` | Derive public keys from stored private keys |
 | `exec` | Run a command and collect stdout, stderr, and exit status |
 | `stat`, `list_dir` | Inspect SFTP metadata and directory entries |
-| `read_file` | Read a file page as UTF-8 or Base64 |
-| `write_file` | Overwrite, append, write at an offset, or atomically replace a file |
+| `read_file` | Download a file page as UTF-8 or Base64 via standard MCP |
+| `write_file` | Upload bytes via standard MCP, with optional SHA-256 verification |
 | `file_op` | `mkdir`, `remove`, `rmdir`, `rename`, `posix_rename`, or `chmod` |
 | `upload_file` | Stream a ChatGPT-authorized attachment to SFTP |
 | `job_start`, `job_status` | Start a persistent job and query its state |
@@ -86,8 +86,19 @@ Dynamic URLs use only `SSH_KEYS`, do not inherit host profiles, and are not list
 
 - **Execution:** `exec` keeps at most 512 KiB total across stdout and stderr and reports truncation. Its default timeout is 60 seconds. A nonzero exit code is a normal result; a timeout or lost connection does not prove the remote process stopped. Use `job_start` for long commands or large logs.
 - **Pagination:** `read_file` and `job_output` use byte offsets. Continue with the returned `next_offset` while `has_more` is true; pages may shrink to fit the response budget or a UTF-8 boundary. Directory listings are not stable snapshots.
-- **Uploads:** `upload_file` requires client support for `openai/fileParams` and accepts attachments up to **512 MB (decimal)**. Supply `expected_sha256` to verify content. Remote files can be inspected through `read_file`; there is no attachment-download tool.
+- **Uploads:** `upload_file` requires client support for `openai/fileParams` and accepts attachments up to **512 MB (decimal)**. Supply `expected_sha256` to verify content. Clients without that proprietary extension, including Muse, can transfer files via the ordinary MCP tools below.
 - **Writes:** Direct writes can leave a partial file on failure. `write_file(mode="atomic_replace")` and `upload_file(atomic_replace=true)` require the server's SFTP POSIX rename extension.
+
+### Portable file transfer (Muse and other MCP clients)
+
+No attachment reference or public download URL is required. These tools use ordinary JSON parameters and a JSON object in the MCP text result.
+
+- **Download:** Call `read_file(host="HOST_DEV", path="/tmp/data.bin", offset=0, limit_bytes=65536, encoding="base64")`. Decode each page's Base64 `data` into bytes in the client; continue at `next_offset` until `has_more` is false. Decode pages separately (do not concatenate Base64 strings). Explicit Base64 preserves arbitrary bytes and never adjusts for UTF-8 boundaries.
+- **Upload:** Read the file in client-side chunks, Base64-encode each chunk, and call `write_file(..., data=<encoded chunk>, encoding="base64", mode="overwrite")` for the first chunk. For subsequent pages use `mode="offset", offset=<byte offset>` to make retries idempotent. Optionally set `expected_sha256` to the hex SHA-256 of the decoded chunk; a mismatch is rejected before SFTP writes. Choose smaller chunks if the client imposes a lower request limit.
+- **Whole-file safety:** Use a unique sibling staging path for multi-chunk uploads. Verify the final size and SHA-256, then use `file_op(operation="posix_rename", path=<staging path>, destination=<target>)` if the server supports the extension. This keeps the original target intact until transfer succeeds. Files changing concurrently during downloads are not snapshots; verify the source size and digest if consistency matters.
+- **Client integration:** Reassemble downloaded bytes in the client's filesystem and use that client's attachment/share mechanism if needed. This is a portable bytes protocol, not automatic injection into a client's file library.
+
+ChatGPT callers may continue using native `upload_file`, which streams the authorized attachment without exposing Base64 to the model.
 
 ## Persistent Linux jobs
 

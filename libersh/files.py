@@ -1,6 +1,7 @@
 """SFTP primitives: offset reads, explicit write modes, and bounded memory."""
 import base64
 import binascii
+import hashlib
 import os
 import posixpath
 import uuid
@@ -9,14 +10,17 @@ from .response import DEFAULT_PAGE, fit_page_payload, limit_bytes
 
 
 async def read_sftp_page(sftp, path: str, *, offset: int = 0, limit: int = DEFAULT_PAGE,
-                         metadata: dict | None = None) -> dict:
+                         metadata: dict | None = None, encoding: str = "auto") -> dict:
     limit_bytes(limit)
+    if encoding not in ("auto", "base64"):
+        raise ValueError("encoding must be auto or base64")
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be nonnegative")
     attrs = await sftp.stat(path)
     size = attrs.size or 0
     if offset >= size:
-        return fit_page_payload(b"", offset, size, limit, {**(metadata or {}), "path": path})
+        return fit_page_payload(b"", offset, size, limit, {**(metadata or {}), "path": path},
+                                encoding=encoding)
     data = bytearray()
     async with sftp.open(path, "rb", block_size=65536) as file:
         await file.seek(offset)
@@ -26,18 +30,25 @@ async def read_sftp_page(sftp, path: str, *, offset: int = 0, limit: int = DEFAU
                 break
             data.extend(chunk)
     return fit_page_payload(bytes(data), offset, size, limit,
-                            {**(metadata or {}), "path": path})
+                            {**(metadata or {}), "path": path}, encoding=encoding)
 
 
-def decode_payload(data: str, encoding: str) -> bytes:
+def decode_payload(data: str, encoding: str, *, expected_sha256: str | None = None) -> bytes:
     if encoding == "utf-8":
-        return data.encode("utf-8")
-    if encoding == "base64":
+        payload = data.encode("utf-8")
+    elif encoding == "base64":
         try:
-            return base64.b64decode(data, validate=True)
+            payload = base64.b64decode(data, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise ValueError("Invalid base64 data") from exc
-    raise ValueError("encoding must be utf-8 or base64")
+    else:
+        raise ValueError("encoding must be utf-8 or base64")
+    if expected_sha256 is not None:
+        if len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256):
+            raise ValueError("expected_sha256 must be a 64-digit hex string")
+        if hashlib.sha256(payload).hexdigest() != expected_sha256.lower():
+            raise ValueError("write payload SHA-256 mismatch")
+    return payload
 
 
 async def write_sftp(sftp, path: str, data: bytes, *, mode: str = "overwrite",
